@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 
@@ -7,12 +7,13 @@ if (args.Length > 0 && int.TryParse(args[0], out int p)) port = p;
 
 var clients = new Dictionary<string, ClientState>();
 var lockObj = new object();
-var history = new Queue<string>();
+var history = new Queue<string>(); // Бонус: история сообщений
 
 var listener = new TcpListener(IPAddress.Any, port);
 listener.Start();
 Log($"Сервер запущен на порту {port}. Ctrl+C — остановка.");
 
+// Бонус: UDP автообнаружение сервера
 _ = Task.Run(async () =>
 {
     using var udp = new UdpClient(5556);
@@ -34,7 +35,7 @@ _ = Task.Run(async () =>
 while (true)
 {
     TcpClient client = await listener.AcceptTcpClientAsync();
-    _ = HandleClientAsync(client);
+    _ = HandleClientAsync(client); 
 }
 
 async Task HandleClientAsync(TcpClient client)
@@ -55,16 +56,22 @@ async Task HandleClientAsync(TcpClient client)
             client.Close();
             return;
         }
-        writer.WriteLine("OK");
+        writer.WriteLine("OK"); // Ник принят
         clients.Add(nick, new ClientState(nick, writer, "General"));
     }
 
     Log($"{nick} подключился ({endpoint})");
     await BroadcastAsync($"*** {nick} вошёл в чат ***", "General");
 
+    // Бонус: отправка истории новому клиенту
+    List<string> historySnapshot;
     lock (lockObj)
     {
-        foreach (var msg in history) await writer.WriteLineAsync(msg);
+        historySnapshot = history.ToList(); // Берем копию под локом
+    }
+    foreach (var msg in historySnapshot) // Отправляем уже без лока
+    {
+        await writer.WriteLineAsync(msg);
     }
 
     try
@@ -76,14 +83,16 @@ async Task HandleClientAsync(TcpClient client)
 
             if (line == "/list")
             {
+                string users;
                 lock (lockObj)
                 {
-                    var users = string.Join(", ", clients.Keys);
-                    await writer.WriteLineAsync($"*** Пользователи онлайн: {users} ***");
+                    users = string.Join(", ", clients.Keys); // Берем данные под локом
                 }
+                await writer.WriteLineAsync($"*** Пользователи онлайн: {users} ***"); // Отправляем без лока
             }
             else if (line.StartsWith("/w "))
             {
+                // /w ник текст
                 var parts = line.Split(' ', 3);
                 if (parts.Length >= 3)
                 {
@@ -95,16 +104,25 @@ async Task HandleClientAsync(TcpClient client)
             }
             else if (line.StartsWith("/join "))
             {
+                // Бонус: комнаты
                 string newRoom = line.Substring(6).Trim();
+                string? oldRoom = null;
+                bool roomChanged = false;
+
                 lock (lockObj)
                 {
                     if (clients.ContainsKey(nick))
                     {
-                        var oldRoom = clients[nick].Room;
+                        oldRoom = clients[nick].Room;
                         clients[nick] = clients[nick] with { Room = newRoom };
-                        BroadcastAsync($"*** {nick} перешёл в комнату {newRoom} ***", oldRoom).Wait();
-                        BroadcastAsync($"*** {nick} присоединился к комнате ***", newRoom).Wait();
+                        roomChanged = true;
                     }
+                }
+
+                if (roomChanged)
+                {
+                    await BroadcastAsync($"*** {nick} перешёл в комнату {newRoom} ***", oldRoom!);
+                    await BroadcastAsync($"*** {nick} присоединился к комнате ***", newRoom);
                 }
             }
             else
@@ -112,8 +130,8 @@ async Task HandleClientAsync(TcpClient client)
                 string room;
                 lock (lockObj) room = clients[nick].Room;
                 string formattedMsg = $"[{DateTime.Now:HH:mm:ss}] {nick}: {line}";
-
-                lock (lockObj)
+                
+                lock (lockObj) 
                 {
                     history.Enqueue(formattedMsg);
                     if (history.Count > 10) history.Dequeue();
@@ -144,28 +162,25 @@ async Task HandleClientAsync(TcpClient client)
 async Task SendPrivateMessageAsync(string sender, string target, string message)
 {
     StreamWriter? targetWriter = null;
+    StreamWriter? senderWriter = null;
+
     lock (lockObj)
     {
         if (clients.ContainsKey(target)) targetWriter = clients[target].Writer;
+        if (clients.ContainsKey(sender)) senderWriter = clients[sender].Writer;
     }
 
     if (targetWriter != null)
     {
         await targetWriter.WriteLineAsync($"[{DateTime.Now:HH:mm:ss}] (ЛС) {sender}: {message}");
-        lock (lockObj)
-        {
-            if (clients.ContainsKey(sender))
-                clients[sender].Writer.WriteLineAsync($"*** Отправлено {target}: {message}").Wait();
-        }
+        if (senderWriter != null)
+            await senderWriter.WriteLineAsync($"*** Отправлено {target}: {message} ***");
         Log($"ЛС от {sender} к {target}: {message}");
     }
     else
     {
-        lock (lockObj)
-        {
-            if (clients.ContainsKey(sender))
-                clients[sender].Writer.WriteLineAsync($"*** Ошибка: пользователь {target} не найден ***").Wait();
-        }
+        if (senderWriter != null)
+            await senderWriter.WriteLineAsync($"*** Ошибка: пользователь {target} не найден ***");
     }
 }
 
@@ -191,7 +206,7 @@ void Log(string message)
     Console.WriteLine(logLine);
     lock (lockObj)
     {
-        File.AppendAllText("chat.log", logLine + Environment.NewLine);
+        File.AppendAllText("chat.log", logLine + Environment.NewLine); // Журнал сервера
     }
 }
 
